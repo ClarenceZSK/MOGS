@@ -1,5 +1,4 @@
 import os
-import colorsys
 import numpy as np
 import cv2
 import pandas as pd
@@ -11,20 +10,6 @@ def safe_round_xy(x, y, W, H):
     if ix >= W: ix = W - 1
     if iy >= H: iy = H - 1
     return ix, iy
-
-def load_depth_png_for_cluster(path: str) -> np.ndarray:
-    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise FileNotFoundError(f"无法读取深度图：{path}")
-    if img.ndim == 3:
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    if img.dtype == np.uint16:
-        depth = img.astype(np.float32) / 65535.0
-    elif img.dtype == np.uint8:
-        depth = img.astype(np.float32) / 255.0
-    else:
-        depth = img.astype(np.float32)
-    return depth
 
 def build_instance_map_depth_aware(bitmaps: np.ndarray, depth: np.ndarray,
                                    smaller_is_closer: bool = False):
@@ -224,70 +209,30 @@ def _find_nearest_mask_excluding(ix, iy, inst_map, exclude_ids, r_init, r_max):
         r += max(1, r // 2)
     return -1
 
-def _adjacency_from_inst(inst_map: np.ndarray, ids: list[int]):
-    H, W = inst_map.shape
-    adj = {i: set() for i in ids}
-    a = inst_map[:, :-1]; b = inst_map[:, 1:]
-    mask = (a != b) & (a >= 0) & (b >= 0)
-    for y, x in zip(*np.where(mask)):
-        i, j = int(a[y, x]), int(b[y, x])
-        if i != j: adj[i].add(j); adj[j].add(i)
-    a = inst_map[:-1, :]; b = inst_map[1:, :]
-    mask = (a != b) & (a >= 0) & (b >= 0)
-    for y, x in zip(*np.where(mask)):
-        i, j = int(a[y, x]), int(b[y, x])
-        if i != j: adj[i].add(j); adj[j].add(i)
-    return adj
-
-def _greedy_color(ids: list[int], adj: dict[int, set], K_palette: int = 24):
-    palette = []
-    for k in range(K_palette):
-        h = k / K_palette
-        s, v = 0.8, 0.95
-        r, g, b = colorsys.hsv_to_rgb(h, s, v)
-        palette.append((int(b*255), int(g*255), int(r*255)))
-    order = sorted(ids, key=lambda i: len(adj.get(i, [])), reverse=True)
-    color_of = {}
-    for i in order:
-        forbidden = {color_of[j] for j in adj.get(i, []) if j in color_of}
-        for cidx in range(K_palette):
-            if cidx not in forbidden:
-                color_of[i] = cidx
-                break
-        if i not in color_of:
-            color_of[i] = 0
-    id2bgr = {i: palette[color_of[i]] for i in ids}
-    return id2bgr
-
-def process_clustering_for_frame(frame_id, depth_png_path, mask_npz_path, points_csv_path,
-                                 output_mask_dir, output_csv_dir, output_viz_dir, 
-                                 output_point_viz_dir, image_folder):
-    # 读取深度图
-    depth = load_depth_png_for_cluster(depth_png_path)
+def process_clustering_for_frame(frame_id, depth, mask_npz_path, points_csv_path,
+                                 output_mask_dir, output_csv_dir):
+    """用当前帧的相对深度和分割掩膜给三角化点分配实例 ID。"""
     H, W = depth.shape
-
-    # 读取原始掩码
-    data = np.load(mask_npz_path)
-    if 'bitmaps' in data:
-        bitmaps_raw = data['bitmaps']
-    else:
-        bitmaps_raw = data['arr_0']
+    with np.load(mask_npz_path) as data:
+        bitmaps_raw = data['bitmaps'] if 'bitmaps' in data else data['arr_0']
+    if bitmaps_raw.size == 0:
+        bitmaps_raw = np.empty((0, H, W), dtype=np.uint8)
     bitmaps = (bitmaps_raw > 0).astype(np.uint8)
     if bitmaps.ndim == 2:
         bitmaps = bitmaps[np.newaxis, ...]
-    N, Hm, Wm = bitmaps.shape
+    _, Hm, Wm = bitmaps.shape
     if (Hm, Wm) != (H, W):
-        raise ValueError(f"深度图尺寸 ({H},{W}) 与掩码尺寸 ({Hm},{Wm}) 不匹配")
+        raise ValueError(f"Depth shape {(H, W)} does not match mask shape {(Hm, Wm)}")
 
     # 构建深度感知的实例映射图
-    inst_map, rep_depth = build_instance_map_depth_aware(bitmaps, depth, smaller_is_closer=False)
+    inst_map, _ = build_instance_map_depth_aware(bitmaps, depth, smaller_is_closer=False)
     inst_map = _relabel_disconnected_components(inst_map, keep_largest=True)
     
     # 合并小掩码
     SMALL_MASK_MIN_PIXELS = 300
     SMALL_MASK_CAND_WIN_RADIUS = 12
     SMALL_MASK_MAX_MEAN_DIST = 4.5
-    inst_map, merged_any, merged_count = _merge_small_masks_by_area(
+    inst_map, _, _ = _merge_small_masks_by_area(
         inst_map, SMALL_MASK_MIN_PIXELS, SMALL_MASK_CAND_WIN_RADIUS, SMALL_MASK_MAX_MEAN_DIST
     )
     
@@ -301,7 +246,7 @@ def process_clustering_for_frame(frame_id, depth_png_path, mask_npz_path, points
     required_cols = ['point_id', 'pixel_x', 'pixel_y', 'X', 'Y', 'Z', 'omega']
     for col in required_cols:
         if col not in df_points.columns:
-            raise ValueError(f"特征点CSV缺少列: {col}")
+            raise ValueError(f"Missing feature CSV column: {col}")
 
     # 分配 mask_id
     mask_ids = []
@@ -319,7 +264,7 @@ def process_clustering_for_frame(frame_id, depth_png_path, mask_npz_path, points
     EDGE_REFINE_ENABLED = True
     EDGE_REFINE_RADIUS = 3
     if EDGE_REFINE_ENABLED and EDGE_REFINE_RADIUS > 0:
-        new_mask_ids = df_points['mask_id'].to_numpy()
+        new_mask_ids = df_points['mask_id'].to_numpy(copy=True)
         for i_row, (mid, x, y) in enumerate(zip(df_points['mask_id'], xs, ys)):
             ix, iy = safe_round_xy(x, y, W, H)
             new_mid = _reassign_to_nearby_closer_mask(ix, iy, int(mid), inst_map, rep_depth, r=EDGE_REFINE_RADIUS)
@@ -334,7 +279,7 @@ def process_clustering_for_frame(frame_id, depth_png_path, mask_npz_path, points
     if ZERO_DEPTH_REASSIGN_ENABLED:
         bad_mask_ids = set(np.where(np.isfinite(rep_depth) & (np.abs(rep_depth) <= ZERO_DEPTH_EPS))[0].tolist())
         if bad_mask_ids:
-            new_mask_ids = df_points['mask_id'].to_numpy()
+            new_mask_ids = df_points['mask_id'].to_numpy(copy=True)
             for i_row, (mid, x, y) in enumerate(zip(df_points['mask_id'], xs, ys)):
                 if int(mid) in bad_mask_ids:
                     ix, iy = safe_round_xy(x, y, W, H)
@@ -348,11 +293,8 @@ def process_clustering_for_frame(frame_id, depth_png_path, mask_npz_path, points
     # 保存优化后的掩码
     os.makedirs(output_mask_dir, exist_ok=True)
     mask_out_path = os.path.join(output_mask_dir, f"{frame_id:06d}_bitmaps.npz")
-    if K > 0:
-        bitmaps_out = (inst_map[None, :, :] == np.arange(K)[:, None, None]).astype(np.uint8)
-        np.savez_compressed(mask_out_path, bitmaps=bitmaps_out)
-    else:
-        np.savez_compressed(mask_out_path, bitmaps=np.array([]))
+    bitmaps_out = (inst_map[None, :, :] == np.arange(K)[:, None, None]).astype(np.uint8)
+    np.savez_compressed(mask_out_path, bitmaps=bitmaps_out)
 
     # 保存CSV
     os.makedirs(output_csv_dir, exist_ok=True)
