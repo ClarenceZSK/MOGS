@@ -1,5 +1,15 @@
+import cv2
 from lightglue import LightGlue, SuperPoint
-from lightglue.utils import load_image, rbd, filter_features_with_prosac
+from lightglue.utils import numpy_image_to_torch, rbd
+
+
+def filter_features_with_prosac(kpts0, kpts1, matches, threshold):
+    """沿用原跟踪流程的基础矩阵估计参数，保留内点匹配。"""
+    pairs = matches.cpu().numpy()
+    points0 = kpts0.cpu().numpy()[pairs[:, 0], :2]
+    points1 = kpts1.cpu().numpy()[pairs[:, 1], :2]
+    fundamental, mask = cv2.findFundamentalMat(points0, points1, cv2.RHO, threshold, 0.99)
+    return pairs[mask.ravel().astype(bool)], fundamental
 
 
 class TrackingSystem:
@@ -25,7 +35,7 @@ class TrackingSystem:
     def initialize_first_frame(self, image_bgr, frame_id=0):
         """初始化第一帧，建立初始特征点"""
 
-        image_tensor = load_image(image_bgr)
+        image_tensor = numpy_image_to_torch(image_bgr)
         feats = self.extractor.extract(image_tensor.to(self.device))
         feats_rbd = rbd(feats)
         kpts = feats_rbd["keypoints"]
@@ -43,7 +53,7 @@ class TrackingSystem:
     def process_frame(self, image_bgr, frame_id):
         """跟踪当前帧，返回关键点索引到全局点 ID 的映射。"""
 
-        image_tensor = load_image(image_bgr)
+        image_tensor = numpy_image_to_torch(image_bgr)
 
         feats_curr = self.extractor.extract(image_tensor.to(self.device))
 

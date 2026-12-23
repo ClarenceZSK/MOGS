@@ -7,6 +7,7 @@
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -302,33 +303,12 @@ class StreamingGaussianSplatting:
         self.initialized = True
         self.frame_count = 1
     
-    def on_new_frame(self, image: np.ndarray, pose: np.ndarray,
-                     depth: Optional[np.ndarray] = None,
-                     density_geometry_mask: Optional[np.ndarray] = None,
-                     density_affine_mask: Optional[np.ndarray] = None,
-                     density_reference_depth: Optional[np.ndarray] = None,
-                     density_external_gaussians: Optional[int] = None,
-                     gaussian_frame_ids: Optional[torch.Tensor] = None
-                     ) -> float:
+    def _rasterize(self, viewmat: torch.Tensor, K: torch.Tensor):
         from gsplat import rasterization
 
-        if not self.initialized:
-            if depth is not None:
-                self.initialize_from_depth(image, depth)
-            else:
-                raise ValueError("A depth map is required for Gaussian initialization")
-        
-        image_gt = torch.from_numpy(image).float().to(self.device) / 255.0
-        viewmat = self._build_viewmat(pose)
-        K = self.camera.get_intrinsics_matrix(self.device)
-        if self.strategy_config.enabled:
-            # child split 验证会复用当前训练视角，不需要再次调用 rasterizer。
-            self._density_viewmat = viewmat.detach()
-            self._density_K = K.detach()
-        
         colors_reshaped = torch.sigmoid(self.colors)  # [N, sh_dim, 3]
         opacities = torch.sigmoid(self.opacities)
-    
+
         H, W = self.camera.height, self.camera.width
         backgrounds = self.background[None, :]
 
@@ -350,7 +330,41 @@ class StreamingGaussianSplatting:
             render_mode='RGB',
             packed=False,
         )
-        rendered = rendered[0]
+        return rendered[0], meta
+
+    @torch.no_grad()
+    def save_frame_render(self, pose: np.ndarray, path: Path):
+        """用本帧训练完成后的参数和训练视角渲染一次，保存为 PNG。"""
+        viewmat = self._build_viewmat(pose)
+        K = self.camera.get_intrinsics_matrix(self.device)
+        rendered, _ = self._rasterize(viewmat, K)
+        rgb = rendered.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+        if not cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)):
+            raise OSError(f"Failed to save rendered frame to {path}")
+
+    def on_new_frame(self, image: np.ndarray, pose: np.ndarray,
+                     depth: Optional[np.ndarray] = None,
+                     density_geometry_mask: Optional[np.ndarray] = None,
+                     density_affine_mask: Optional[np.ndarray] = None,
+                     density_reference_depth: Optional[np.ndarray] = None,
+                     density_external_gaussians: Optional[int] = None,
+                     gaussian_frame_ids: Optional[torch.Tensor] = None
+                     ) -> float:
+        if not self.initialized:
+            if depth is not None:
+                self.initialize_from_depth(image, depth)
+            else:
+                raise ValueError("A depth map is required for Gaussian initialization")
+
+        image_gt = torch.from_numpy(image).float().to(self.device) / 255.0
+        viewmat = self._build_viewmat(pose)
+        K = self.camera.get_intrinsics_matrix(self.device)
+        if self.strategy_config.enabled:
+            # child split 验证会复用当前训练视角，不需要再次调用 rasterizer。
+            self._density_viewmat = viewmat.detach()
+            self._density_K = K.detach()
+
+        rendered, meta = self._rasterize(viewmat, K)
 
         # gsplat 的屏幕空间均值必须在 backward 前 retain_grad；否则无法得到
         # 3DGS 密度控制所需的 image-plane 梯度。

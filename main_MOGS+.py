@@ -46,6 +46,7 @@ SA2_MASK_FOLDER = OUTPUT_ROOT_DIR / "sa2_mask" / "masks"
 CLUSTER_MASK_DIR = OUTPUT_ROOT_DIR / "cluster" / "bitmaps_merged"
 CLUSTER_CSV_DIR = OUTPUT_ROOT_DIR / "cluster" / "per_frame_csvs"
 SUPERVISION_OUTPUT_DIR = OUTPUT_ROOT_DIR / "supervision"
+GSPLAT_OUTPUT_DIR = OUTPUT_ROOT_DIR / "gsplat"
 
 START_FRAME = 0
 
@@ -368,7 +369,8 @@ def main():
     )
 
     for directory in (FRAME_CSV_DIR, DA3_OUTPUT_FOLDER, SA2_MASK_FOLDER,
-                      CLUSTER_MASK_DIR, CLUSTER_CSV_DIR, SUPERVISION_OUTPUT_DIR):
+                      CLUSTER_MASK_DIR, CLUSTER_CSV_DIR, SUPERVISION_OUTPUT_DIR,
+                      GSPLAT_OUTPUT_DIR):
         Path(directory).mkdir(parents=True, exist_ok=True)
 
     print("Loading camera poses...")
@@ -587,12 +589,15 @@ def main():
                 external_gaussians=density_external_gaussians,
                 gaussian_frame_ids=train_gaussian_frame_ids,
             )
-            gs.train_gaussian_frame(
+            completed, _ = gs.train_gaussian_frame(
                 gs_trainer, image_rgb, current_pose, iterations=GS_ITERS,
                 early_stop_loss=GS_EARLY_STOP_LOSS,
                 min_iters_before_early_stop=GS_MIN_ITERS_BEFORE_EARLY_STOP,
                 min_iters_after_density_event=GS_MIN_ITERS_AFTER_DENSITY_EVENT,
             )
+
+            if completed > 0:
+                gs_trainer.save_frame_render(current_pose, GSPLAT_OUTPUT_DIR / f"{frame_id:06d}_rendering.png")
 
             train_gaussian_frame_ids, _ = gs.summarize_frame_densification(
                 gs_trainer, train_gaussian_frame_ids, frame_id, n_initial_new_current_frame,

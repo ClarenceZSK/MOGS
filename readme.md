@@ -14,44 +14,41 @@ Large-scale scene reconstruction supports semantic reasoning and prediction in a
 
 ## Getting started
 
-### 1. Get the code
-
-If you already have the MOGS+ source files, open the directory containing `main_MOGS+.py`. Otherwise, clone the project repository and check that your checkout contains the MOGS+ files listed below.
+### 1. Clone the repository
 
 ```bash
 git clone --recursive https://github.com/ClarenceZSK/MOGS.git
 cd MOGS
 ```
 
-| MOGS+ file | Role |
-| --- | --- |
-| [`main_MOGS+.py`](main_MOGS+.py) | Configures the models, camera, and output paths and runs the reconstruction frame by frame. |
-| [`gaussian_sampling.py`](gaussian_sampling.py) | Samples pixels using mask boundaries, image gradients, and local rendering errors. |
-| [`rgc_adaptive_init.py`](rgc_adaptive_init.py) | Combines regional cues and tracked features to select 3D points for Gaussian initialization. |
+`main_MOGS+.py` is the entry point for MOGS+.
 
 ### 2. Set up the environment
 
-If you already have the MOGS environment, run `conda activate MOGS` and reuse your installed dependencies and checkpoints.
-
-For a new installation, use the original `MOGS_environment.yml` from MOGS. If the file is missing from your MOGS+ directory, copy it there before running the commands below.
+We tested MOGS+ with the following configuration.
 
 | Component | Tested configuration |
 | --- | --- |
+| OS | Ubuntu 22.04 (Linux x86_64) |
 | Python | 3.10.20 |
 | PyTorch | 2.5.1 with CUDA 12.1 |
 | Torchvision | 0.20.1 |
-| GPU | NVIDIA GPU with a CUDA 12.1-compatible driver |
+| GPU | NVIDIA GeForce RTX 4090 |
+| Build tools | CUDA Toolkit 12.3 and GCC 11.4 |
+
+Install Git and the CUDA build tools, then create the Conda environment from [`MOGS_environment.yml`](MOGS_environment.yml).
 
 ```bash
 conda env create -f MOGS_environment.yml
 conda activate MOGS
+python -m pip check
 ```
 
-The environment includes the CUDA runtime libraries and cuDNN. Make sure your NVIDIA driver supports CUDA 12.1.
+The environment includes the CUDA 12.1 runtime and cuDNN. If your GPU has a different compute capability, adjust `TORCH_CUDA_ARCH_LIST` in [`main_MOGS+.py`](main_MOGS+.py) before running.
 
-### 3. Prepare dependencies and checkpoints
+### 3. Install dependencies and prepare checkpoints
 
-Use the same model checkpoints and dependency layout as MOGS.
+The environment installs DA3, SAM2, LightGlue, and gsplat. Prepare the DA3 and SAM2 checkpoints locally. On first use, PyTorch Hub downloads any missing SuperPoint and LightGlue weights.
 
 | Dependency | Purpose |
 | --- | --- |
@@ -61,7 +58,7 @@ Use the same model checkpoints and dependency layout as MOGS.
 | [LightGlue](https://github.com/cvg/LightGlue) | Feature matching across frames |
 | [gsplat](https://github.com/nerfstudio-project/gsplat) | Gaussian rasterization and optimization |
 
-Keep the LightGlue and gsplat source directories alongside the project scripts and make both packages importable in the active environment. Use the MOGS-compatible LightGlue version. [`tracking.py`](tracking.py) imports `filter_features_with_prosac` from `lightglue.utils` and passes OpenCV images to `load_image`.
+Keep the project directory free of local `lightglue/` and `gsplat/` packages so Python imports the pinned versions from the active environment.
 
 ```text
 MOGS/
@@ -74,14 +71,12 @@ MOGS/
 ├── gaussian_sampling.py
 ├── rgc_adaptive_init.py
 ├── gaussian_splatting.py
-├── MOGS_environment.yml
-├── LightGlue/
-└── gsplat/
+└── MOGS_environment.yml
 ```
 
 ## Run on a dataset
 
-### 1. Prepare the sequence
+### 1. Prepare the dataset
 
 - **Images** — Store sequential PNG frames in one directory, using six-digit filenames such as `000000.png`, `000001.png`, and `000002.png`.
 - **Camera poses** — Provide a KITTI-format text file with one camera-to-world pose per frame. Each line contains 12 whitespace-separated numbers representing a 3 × 4 matrix in row-major order. The first line corresponds to `000000.png`.
@@ -94,28 +89,31 @@ Edit the following settings in [`main_MOGS+.py`](main_MOGS+.py) before running t
 | --- | --- |
 | `IMAGE_FOLDER` | Directory containing the input PNG frames |
 | `POSE_PATH` | Pose file for the same sequence |
-| `SUPERPOINT_WEIGHTS` | Path to the SuperPoint checkpoint |
+| `SUPERPOINT_WEIGHTS` | The pinned SuperPoint implementation uses the PyTorch Hub cache regardless of this path. |
 | `DA3_MODEL_DIR` | Local DA3 model directory containing the configuration and weights |
 | `SA2_CHECKPOINT` | Path to the SAM2 checkpoint |
 | `SA2_CONFIG` | SAM2 configuration matching the checkpoint |
-| `OUTPUT_ROOT_DIR` | Root directory for intermediate results |
+| `OUTPUT_ROOT_DIR` | Root directory for intermediate results and rendered images |
+| `TEMP_DIR` | Writable directory for temporary files |
 | `GS_CAMERA` | Image dimensions (`width`, `height`) and camera intrinsics (`fx`, `fy`, `cx`, `cy`) |
 
-Region-aware Gaussian control is enabled by default. Leave `GS_INIT_QUANTITY_CONTROL_ENABLE`, `RGC_ADAPTIVE_INIT_ENABLE`, and `GS_TRAIN_REGION_CONTROL_ENABLE` set to `True` for the standard MOGS+ pipeline.
+### 3. Run
 
-### 3. Run reconstruction
-
-From the directory containing the entry point, run
+Run MOGS+ from the project root.
 
 ```bash
 python main_MOGS+.py
 ```
 
-The first valid frame initializes the feature tracker. For each subsequent frame, MOGS+ tracks and triangulates features, estimates depth, segments the image, and groups compatible masks. It then refines metric depth and uses regional cues to control Gaussian initialization and growth during training.
+The first valid frame sets the tracking reference. Gaussian initialization starts once valid metric depth and 3D points are available.
 
-### 4. Locate the results
+#### Pipeline overview
 
-The pipeline writes intermediate results under `OUTPUT_ROOT_DIR`.
+Feature tracking → Triangulation → DA3 depth estimation → SAM2 segmentation → Mask clustering → Metric depth refinement → Region-aware Gaussian initialization → 3DGS optimization with region-aware density control
+
+#### Outputs
+
+MOGS+ creates the following directories under `OUTPUT_ROOT_DIR` as needed.
 
 | Directory | Contents |
 | --- | --- |
@@ -124,8 +122,7 @@ The pipeline writes intermediate results under `OUTPUT_ROOT_DIR`.
 | `sa2_mask/masks/` | SAM2 segmentation masks |
 | `cluster/` | Merged masks and corresponding point assignments |
 | `supervision/depth_npy/` | Refined metric depth maps, such as `000001_abs_depth.npy` |
-
-When mapping finishes, `main()` returns the final Gaussian map in memory. The command above does not automatically export a map checkpoint or rendered images.
+| `gsplat/` | Rendered image saved after training each frame, such as `000001_rendering.png` |
 
 ## Citation
 
